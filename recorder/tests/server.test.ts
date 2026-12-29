@@ -1,11 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadSettings } from "../src/auto-record/settings.ts";
 
 let child: ReturnType<typeof Bun.spawn> | undefined;
 let dir: string | undefined;
+
+// A second address of this machine, other than 127.0.0.1, to tell a loopback bind from a wildcard bind.
+// 127.0.0.2 is only loopback on Linux (all of 127/8); macOS has just 127.0.0.1 on lo0 and a connect to it hangs.
+const lan = Object.values(networkInterfaces()).flat().find((a) => a && a.family === "IPv4" && !a.internal)?.address;
+const second = lan ?? (process.platform === "linux" ? "127.0.0.2" : undefined);
+const noSecond = second ? "" : ` (skipped: no non-loopback IPv4 on ${process.platform})`;
+
+function reach(host: string, port: number) {
+  return fetch(`http://${host}:${port}/status`, { signal: AbortSignal.timeout(2000) });
+}
 
 afterEach(async () => {
   if (child) {
@@ -43,9 +53,21 @@ async function post(base: string, path: string, body: unknown) {
   return fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 
-test("server defaults to loopback and sanitizes provider settings", async () => {
-  const { base, port } = await start();
-  await expect(fetch(`http://127.0.0.2:${port}/status`)).rejects.toThrow();
+test.skipIf(!second)("server defaults to loopback" + noSecond, async () => {
+  // First prove the second address answers on a wildcard listener, so no answer below means "not bound there".
+  // A closed port may be refused or silently dropped (macOS firewall stealth mode), so both count as no answer.
+  const wildcard = Bun.serve({ hostname: "0.0.0.0", port: 0, fetch: () => new Response() });
+  try {
+    expect((await reach(second!, wildcard.port)).status).toBe(200);
+  } finally {
+    wildcard.stop(true);
+  }
+  const { port } = await start();
+  await expect(reach(second!, port)).rejects.toThrow();
+}, 10000);
+
+test("server sanitizes provider settings", async () => {
+  const { base } = await start();
   const providers = [null, {}, { type: "unknown" }, { type: "openrouter", model: " x:free ", baseUrl: " https://example.com ", enabled: false, extra: "ignored" }];
   const response = await post(base, "/settings", { providers });
   expect(response.status).toBe(200);
@@ -58,9 +80,9 @@ test("server defaults to loopback and sanitizes provider settings", async () => 
   expect((await (await post(base, "/settings", { providers: "invalid" })).json()).providers).toBeUndefined();
 }, 10000);
 
-test("HOST permits an explicit wildcard bind", async () => {
+test.skipIf(!second)("HOST permits an explicit wildcard bind" + noSecond, async () => {
   const { port } = await start("0.0.0.0");
-  expect((await fetch(`http://127.0.0.2:${port}/status`)).status).toBe(200);
+  expect((await reach(second!, port)).status).toBe(200);
 }, 10000);
 
 test("credential files are private on creation and replacement; invalid keys do not write", async () => {
